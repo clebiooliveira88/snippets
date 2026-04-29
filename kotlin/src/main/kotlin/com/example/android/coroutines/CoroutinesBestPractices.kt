@@ -1,0 +1,276 @@
+/*
+ * Copyright 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.example.android.coroutines
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import java.io.IOException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private object CoroutinesBestPractices {
+    // Placeholder types
+    class ArticleHeadline
+    sealed class LatestNewsUiState {
+        data class Success(val news: List<ArticleHeadline>): LatestNewsUiState()
+    }
+    class Article(val author: String = "")
+    class ArticleWithAuthor(article: Article, author: String)
+    class AuthorsRepository {
+        suspend fun getAuthor(id: String): String = "Author"
+        suspend fun getAllAuthors(): List<String> = emptyList()
+    }
+    sealed class Result<out R> {
+        data class Success<out T>(val data: T) : Result<T>()
+    }
+    fun <T> mutableEmptyList(): MutableList<T> = mutableListOf()
+
+    // [START android_kotlin_coroutines_best_practices_inject]
+    // DO inject Dispatchers
+    class NewsRepositoryInject(
+        private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
+    ) {
+        suspend fun loadNews() = withContext(defaultDispatcher) { /* ... */ }
+    }
+
+    // DO NOT hardcode Dispatchers
+    class NewsRepositoryHardcoded {
+        // DO NOT use Dispatchers.Default directly, inject it instead
+        suspend fun loadNews() = withContext(Dispatchers.Default) { /* ... */ }
+    }
+    // [END android_kotlin_coroutines_best_practices_inject]
+
+    // [START android_kotlin_coroutines_best_practices_mainsafe]
+    class NewsRepositoryMainSafe(private val ioDispatcher: CoroutineDispatcher) {
+
+        // As this operation is manually retrieving the news from the server
+        // using a blocking HttpURLConnection, it needs to move the execution
+        // to an IO dispatcher to make it main-safe
+        suspend fun fetchLatestNews(): List<Article> {
+            return withContext(ioDispatcher) { /* ... implementation ... */ emptyList() }
+        }
+    }
+
+    // This use case fetches the latest news and the associated author.
+    class GetLatestNewsWithAuthorsUseCase(
+        private val newsRepository: NewsRepositoryMainSafe,
+        private val authorsRepository: AuthorsRepository
+    ) {
+        // This method doesn't need to worry about moving the execution of the
+        // coroutine to a different thread as newsRepository is main-safe.
+        // The work done in the coroutine is lightweight as it only creates
+        // a list and add elements to it
+        suspend operator fun invoke(): List<ArticleWithAuthor> {
+            val news = newsRepository.fetchLatestNews()
+
+            val response: MutableList<ArticleWithAuthor> = mutableEmptyList()
+            for (article in news) {
+                val author = authorsRepository.getAuthor(article.author)
+                response.add(ArticleWithAuthor(article, author))
+            }
+            return Result.Success(response).data
+        }
+    }
+    // [END android_kotlin_coroutines_best_practices_mainsafe]
+
+    // [START android_kotlin_coroutines_best_practices_vm]
+    // DO create coroutines in the ViewModel
+    class LatestNewsViewModelInject(
+        private val getLatestNewsWithAuthors: GetLatestNewsWithAuthorsUseCase
+    ) : ViewModel() {
+
+        private val _uiState = MutableStateFlow<LatestNewsUiState>(LatestNewsUiState.Success(emptyList()))
+        val uiState: StateFlow<LatestNewsUiState> = _uiState
+
+        fun loadNews() {
+            viewModelScope.launch {
+                val latestNewsWithAuthors = getLatestNewsWithAuthors()
+                // Convert to ArticleHeadline for UI
+                _uiState.value = LatestNewsUiState.Success(emptyList())
+            }
+        }
+    }
+
+    // Prefer observable state rather than suspend functions from the ViewModel
+    class LatestNewsViewModelWrong(
+        private val getLatestNewsWithAuthors: GetLatestNewsWithAuthorsUseCase
+    ) : ViewModel() {
+        // DO NOT do this. News would probably need to be refreshed as well.
+        // Instead of exposing a single value with a suspend function, news should
+        // be exposed using a stream of data as in the code snippet above.
+        suspend fun loadNews() = getLatestNewsWithAuthors()
+    }
+    // [END android_kotlin_coroutines_best_practices_vm]
+
+    // [START android_kotlin_coroutines_best_practices_immutable]
+    // DO expose immutable types
+    class LatestNewsViewModelImmutable : ViewModel() {
+
+        private val _uiState = MutableStateFlow(LatestNewsUiState.Success(emptyList()))
+        val uiState: StateFlow<LatestNewsUiState> = _uiState
+
+        /* ... */
+    }
+
+    class LatestNewsViewModelMutable : ViewModel() {
+
+        // DO NOT expose mutable types
+        val uiState = MutableStateFlow(LatestNewsUiState.Success(emptyList()))
+
+        /* ... */
+    }
+    // [END android_kotlin_coroutines_best_practices_immutable]
+
+    class Example
+    // [START android_kotlin_coroutines_best_practices_data_layer]
+    // Classes in the data and business layer expose
+    // either suspend functions or Flows
+    class ExampleRepository {
+        suspend fun makeNetworkRequest() { /* ... */ }
+
+        fun getExamples(): Flow<Example> = flow { emit(Example()) }
+    }
+    // [END android_kotlin_coroutines_best_practices_data_layer]
+
+    class BooksRepository {
+        suspend fun getAllBooks(): List<String> = emptyList()
+    }
+    class BookAndAuthors(books: List<String>, authors: List<String>)
+
+    // [START android_kotlin_coroutines_best_practices_parallel]
+    class GetAllBooksAndAuthorsUseCase(
+        private val booksRepository: BooksRepository,
+        private val authorsRepository: AuthorsRepository,
+    ) {
+        suspend fun getBookAndAuthors(): BookAndAuthors {
+            // In parallel, fetch books and authors and return when both requests
+            // complete and the data is ready
+            return coroutineScope {
+                val books = async { booksRepository.getAllBooks() }
+                val authors = async { authorsRepository.getAllAuthors() }
+                BookAndAuthors(books.await(), authors.await())
+            }
+        }
+    }
+    // [END android_kotlin_coroutines_best_practices_parallel]
+
+    open class ArticlesDataSource {
+        fun bookmarkArticle(article: Article) {}
+        fun isBookmarked(article: Article): Boolean = true
+    }
+
+    // [START android_kotlin_coroutines_best_practices_external]
+    class ArticlesRepository(
+        private val articlesDataSource: ArticlesDataSource,
+        private val externalScope: CoroutineScope,
+    ) {
+        // As we want to complete bookmarking the article even if the user moves
+        // away from the screen, the work is done creating a new coroutine
+        // from an external scope
+        suspend fun bookmarkArticle(article: Article) {
+            externalScope.launch { articlesDataSource.bookmarkArticle(article) }
+                .join() // Wait for the coroutine to complete
+        }
+    }
+    // [END android_kotlin_coroutines_best_practices_external]
+
+
+    // [START android_kotlin_coroutines_best_practices_global]
+    // DO inject an external scope instead of using GlobalScope.
+    // GlobalScope can be used indirectly. Here as a default parameter makes sense.
+    class ArticlesRepositoryGlobal(
+        private val articlesDataSource: ArticlesDataSource,
+        private val externalScope: CoroutineScope = GlobalScope,
+        private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
+    ) {
+        // As we want to complete bookmarking the article even if the user moves
+        // away from the screen, the work is done creating a new coroutine
+        // from an external scope
+        suspend fun bookmarkArticle(article: Article) {
+            externalScope.launch(defaultDispatcher) {
+                articlesDataSource.bookmarkArticle(article)
+            }
+                .join() // Wait for the coroutine to complete
+        }
+    }
+
+    // DO NOT use GlobalScope directly
+    class ArticlesRepositoryWrong(
+        private val articlesDataSource: ArticlesDataSource,
+    ) {
+        // As we want to complete bookmarking the article even if the user moves away
+        // from the screen, the work is done creating a new coroutine with GlobalScope
+        suspend fun bookmarkArticle(article: Article) {
+            GlobalScope.launch {
+                articlesDataSource.bookmarkArticle(article)
+            }
+                .join() // Wait for the coroutine to complete
+        }
+    }
+    // [END android_kotlin_coroutines_best_practices_global]
+
+    class File
+    fun readFile(f: File) {}
+
+    fun testCancellable(someScope: CoroutineScope, files: List<File>) {
+        // [START android_kotlin_coroutines_best_practices_cancellable]
+        someScope.launch {
+            for(file in files) {
+                ensureActive() // Check for cancellation
+                readFile(file)
+            }
+        }
+        // [END android_kotlin_coroutines_best_practices_cancellable]
+    }
+}
+
+private object LoginBestPractices {
+    class LoginRepository {
+        fun login(u: String, t: String) {}
+    }
+
+    // [START android_kotlin_coroutines_best_practices_login_vm]
+    class LoginViewModel(
+        private val loginRepository: LoginRepository
+    ) : ViewModel() {
+
+        fun login(username: String, token: String) {
+            viewModelScope.launch {
+                try {
+                    loginRepository.login(username, token)
+                    // Notify view user logged in successfully
+                } catch (exception: IOException) {
+                    // Notify view login attempt failed
+                }
+            }
+        }
+    }
+    // [END android_kotlin_coroutines_best_practices_login_vm]
+}
+
